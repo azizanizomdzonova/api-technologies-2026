@@ -1,0 +1,217 @@
+openapi: 3.0.3
+
+info:
+  title: Credit Scoring API
+  description: |
+    API системы кредитного скоринга.
+
+    Схема: Мобильное приложение → API Gateway → ETL / Feature Pipeline
+    (Redis, БКИ, ML Scoring Service) → PostgreSQL → ответ клиенту.
+
+    Идемпотентность: повторный запрос с тем же X-Request-ID возвращает
+    ранее созданный результат (тот же application_id).
+
+    Деградация: при недоступности БКИ или ML возвращается decision =
+    MANUAL_REVIEW; при недоступности PostgreSQL — HTTP 503.
+  version: 1.1.0
+
+servers:
+  - url: https://api.bank.example.ru
+
+paths:
+  /api/v1/scoring/evaluate:
+    post:
+      summary: Отправка заявки на кредитный скоринг
+      operationId: evaluateScoring
+
+      security:
+        - BearerAuth: []
+
+      parameters:
+        - name: X-Request-ID
+          in: header
+          required: true
+          description: Уникальный идентификатор запроса (также ключ идемпотентности)
+          schema:
+            type: string
+          example: req-123456
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_id, amount, term_months, income_declared, loan_purpose]
+              properties:
+                client_id:
+                  type: integer
+                  example: 12345
+                amount:
+                  type: number
+                  format: double
+                  exclusiveMinimum: 0
+                  example: 500000
+                term_months:
+                  type: integer
+                  minimum: 1
+                  maximum: 120
+                  example: 24
+                income_declared:
+                  type: number
+                  format: double
+                  minimum: 0
+                  example: 75000
+                loan_purpose:
+                  type: string
+                  enum: [consumer, mortgage, car, business, refinance, other]
+                  example: consumer
+
+      responses:
+        "200":
+          description: Результат кредитного скоринга
+          headers:
+            X-Request-ID:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  application_id:
+                    type: string
+                    example: app-98765
+                  client_id:
+                    type: integer
+                    example: 12345
+                  decision:
+                    type: string
+                    enum: [APPROVED, REJECTED, MANUAL_REVIEW]
+                    example: APPROVED
+                  pd:
+                    type: number
+                    format: float
+                    minimum: 0
+                    maximum: 1
+                    description: Probability of Default (0–1)
+                    example: 0.08
+                  scoring_score:
+                    type: integer
+                    description: Скоринговый балл (0–1000)
+                    example: 920
+                  model_version:
+                    type: string
+                    example: credit-model-v1.0
+                  reason:
+                    type: string
+                    description: Причина MANUAL_REVIEW (если применимо)
+                    example: BKI_UNAVAILABLE
+                  created_at:
+                    type: string
+                    format: date-time
+                    example: "2026-12-18T10:30:00Z"
+
+        "400":
+          description: Некорректный запрос
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+        "401":
+          description: Ошибка авторизации
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+        "422":
+          description: Ошибка валидации данных
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+        "503":
+          description: Сервис временно недоступен (например, PostgreSQL)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/scoring/{application_id}:
+    get:
+      summary: Получение результата по application_id
+      operationId: getScoringResult
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: application_id
+          in: path
+          required: true
+          schema:
+            type: string
+          example: app-98765
+        - name: X-Request-ID
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Результат скоринга
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScoringResult'
+        "404":
+          description: Заявка не найдена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    ScoringResult:
+      type: object
+      properties:
+        application_id:
+          type: string
+          example: app-98765
+        client_id:
+          type: integer
+          example: 12345
+        decision:
+          type: string
+          enum: [APPROVED, REJECTED, MANUAL_REVIEW]
+        pd:
+          type: number
+          format: float
+        scoring_score:
+          type: integer
+        model_version:
+          type: string
+        reason:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          example: Bad Request
+        message:
+          type: string
+          example: Amount must be greater than zero
