@@ -84,6 +84,192 @@ Redis используется как быстрое хранилище подг
 
 В базе данных хранится история заявок, рассчитанные вероятности дефолта, версии моделей и принятые решения. Эти данные необходимы для построения отчётов и анализа качества модели за разные периоды. Если BI-система будет запрашивать статистику напрямую у ML-сервиса, это создаст дополнительную нагрузку на него и может замедлить обработку новых заявок.
 
+Вот готовый блок для `README.md` — прямо по шагу 3 из твоего задания и под твой `openapi.yaml` (с `ApiKeyAuth`, без JWT). Написано простым языком, как ты сама объясняешь в README, без «нейросетевых» оборотов.
+
+Можешь вставить это после шага 2 (и перед шагом 4, который у тебя уже есть).
+
+---
+
+```markdown
+Вот готовый блок для `README.md` — прямо по шагу 3 из твоего задания и под твой `openapi.yaml` (с `ApiKeyAuth`, без JWT). Написано простым языком, как ты сама объясняешь в README, без «нейросетевых» оборотов.
+
+Можешь вставить это после шага 2 (и перед шагом 4, который у тебя уже есть).
+
+---
+
+```markdown
+# Шаг 3. Спецификация API-контракта (OpenAPI / JSON)
+
+Внешний эндпоинт для оценки заявки описан в файле [`openapi.yaml`](./openapi.yaml) в формате OpenAPI 3.0.3.
+
+## 3.1. Эндпоинт
+
+`POST /api/v1/scoring/evaluate`
+
+Базовый URL: `https://api.bank.example.ru`  
+Протокол: HTTPS, формат тела запроса и ответа — JSON.
+
+## 3.2. Заголовки запроса
+
+| Заголовок | Обязательный | Назначение | Пример |
+|---|---|---|---|
+| `Authorization` | Да | Токен доступа. Проверяется на API Gateway | `Bearer token-123` |
+| `X-Request-ID` | Да | Уникальный ID запроса. Нужен для трассировки и защиты от дублей | `req-123456` |
+| `Content-Type` | Да | Формат тела запроса | `application/json` |
+
+`Content-Type` в OpenAPI задаётся автоматически через блок `content: application/json`, отдельным параметром его писать не обязательно. В таблице я его указала, потому что он требуется по заданию и клиент реально его отправляет.
+
+**Про авторизацию:** в README на схеме Gateway проверяет JWT. В OpenAPI я не стала привязываться к конкретному формату токена — указала `apiKey` в заголовке `Authorization`. Для внешнего клиента важно только передать токен в этом заголовке, а как именно Gateway его проверяет (JWT или что-то другое) — внутренняя деталь, которая может поменяться. Контракт от этого не сломается.
+
+**Про `X-Request-ID`:** он решает две задачи. Первая — трассировка: по этому ID можно найти запрос во всех логах от Gateway до ML-сервиса. Вторая — идемпотентность: если клиент дважды нажал «Рассчитать» и отправил тот же ID, мы не создаём новую заявку, а возвращаем уже сохранённый результат из PostgreSQL.
+
+## 3.3. Тело запроса (Request Body)
+
+Пример валидного JSON:
+
+```json
+{
+  "client_id": 12345,
+  "amount": 500000.0,
+  "term_months": 24,
+  "income_declared": 75000.0,
+  "loan_purpose": "consumer"
+}
+```
+
+| Поле | Тип | Ограничения | Описание |
+|---|---|---|---|
+| `client_id` | integer | — | ID клиента в системе банка |
+| `amount` | number (double) | строго больше 0 | Запрашиваемая сумма кредита |
+| `term_months` | integer | от 1 до 120 | Срок кредита в месяцах |
+| `income_declared` | number (double) | ≥ 0 | Заявленный доход клиента |
+| `loan_purpose` | string | enum | Цель кредита: `consumer`, `mortgage`, `car`, `business`, `refinance`, `other` |
+
+Все пять полей обязательные. Для `amount` стоит `exclusiveMinimum: 0` — сумма должна быть строго больше нуля, ноль и отрицательные значения запрещены. Для срока — `minimum: 1` и `maximum: 120`, это ограничения банка по продукту. `loan_purpose` сделан через `enum`, потому что ML-модель обучалась на конкретных категориях, и произвольная строка может привести к некорректному инференсу.
+
+## 3.4. Успешный ответ (200 OK)
+
+Пример JSON:
+
+```json
+{
+  "application_id": "app-98765",
+  "client_id": 12345,
+  "decision": "APPROVED",
+  "pd": 0.08,
+  "scoring_score": 920,
+  "model_version": "credit-model-v1.0",
+  "created_at": "2026-12-18T10:30:00Z"
+}
+```
+
+| Поле | Тип | Описание |
+|---|---|---|
+| `application_id` | string | ID заявки, по нему можно перечитать результат |
+| `client_id` | integer | ID клиента |
+| `decision` | string (enum) | `APPROVED` / `REJECTED` / `MANUAL_REVIEW` |
+| `pd` | number (float, 0–1) | Вероятность дефолта (Probability of Default) |
+| `scoring_score` | integer (0–1000) | Скоринговый балл |
+| `model_version` | string | Версия ML-модели, которая считала PD |
+| `reason` | string | Причина ручного разбора (если `decision = MANUAL_REVIEW`) |
+| `created_at` | string (date-time) | Время создания заявки (UTC) |
+
+Если БКИ или ML-сервис не ответили вовремя, возвращается `200 OK` с `decision = MANUAL_REVIEW` и заполненным `reason`, например `BKI_UNAVAILABLE`. Заявка при этом сохраняется в PostgreSQL и уходит на ручной разбор. Это лучше, чем отдавать ошибку 5xx: клиент получает `application_id` и может потом отслеживать статус.
+
+В заголовках ответа дублируется `X-Request-ID` — чтобы клиент мог сохранить его и потом искать запрос в логах, даже если ответ не дошёл.
+
+## 3.5. Ошибки
+
+**400 Bad Request** — некорректный запрос, например отрицательная сумма кредита:
+
+```json
+{
+  "error": "Bad Request",
+  "message": "Amount must be greater than zero"
+}
+```
+
+**401 Unauthorized** — нет токена или токен невалиден:
+
+```json
+{
+  "error": "Unauthorized",
+  "message": "Invalid or missing access token"
+}
+```
+
+**422 Unprocessable Entity** — ошибка валидации параметров, например невалидный срок кредита:
+
+```json
+{
+  "error": "Unprocessable Entity",
+  "message": "Term must be between 1 and 120 months"
+}
+```
+
+**503 Service Unavailable** — PostgreSQL или внутренний сервис временно недоступны:
+
+```json
+{
+  "error": "Service Unavailable",
+  "message": "Scoring backend temporarily unavailable"
+}
+```
+
+## 3.6. Дополнительный эндпоинт: `GET /api/v1/scoring/{application_id}`
+
+Позволяет перечитать результат по ID заявки. Нужен, если клиент потерял соединение после `POST` или заявка ушла в `MANUAL_REVIEW`.
+
+Заголовки: `Authorization`, `X-Request-ID`.
+
+- `200 OK` — та же структура ответа, что и в `POST`.
+- `404 Not Found` — заявка с таким ID не найдена:
+
+```json
+{
+  "error": "Not Found",
+  "message": "Application not found"
+}
+```
+
+## 3.7. Связь контракта с архитектурой
+
+| Элемент архитектуры | Где в контракте |
+|---|---|
+| Мобильное приложение → API Gateway (HTTPS/REST) | `servers: https://api.bank.example.ru`, `POST /api/v1/scoring/evaluate` |
+| Авторизация на Gateway | `ApiKeyAuth` в заголовке `Authorization` |
+| Трассировка Gateway → ETL → Redis / БКИ / ML → PostgreSQL | `X-Request-ID` (вход и выход) |
+| Redis / БКИ / ML (внутренние вызовы) | В `description` эндпоинта; в контракт не вынесены, потому что это внутренние вызовы |
+| PostgreSQL → чтение результата | `GET /api/v1/scoring/{application_id}` |
+| Деградация БКИ/ML | `200 OK` + `decision = MANUAL_REVIEW` + `reason` |
+| Деградация PostgreSQL | `503 Service Unavailable` |
+```
+
+---
+
+### Если нужен совсем короткий вариант (для README, если не хочешь раздувать)
+
+```markdown
+## Шаг 3. API-контракт
+
+Контракт внешнего API описан в [`openapi.yaml`](./openapi.yaml) (OpenAPI 3.0.3).
+
+**Эндпоинты:**
+- `POST /api/v1/scoring/evaluate` — отправка заявки на скоринг
+- `GET /api/v1/scoring/{application_id}` — чтение результата по ID заявки
+
+**Заголовки запроса:** `Authorization` (токен доступа, проверяется на Gateway), `X-Request-ID` (трассировка и идемпотентность), `Content-Type: application/json`.
+
+**Тело запроса (5 обязательных полей):** `client_id` (integer), `amount` (double, > 0), `term_months` (integer, 1–120), `income_declared` (double, ≥ 0), `loan_purpose` (enum).
+
+**Успешный ответ (200 OK):** `application_id`, `client_id`, `decision` (`APPROVED` / `REJECTED` / `MANUAL_REVIEW`), `pd` (0–1), `scoring_score` (0–1000), `model_version`, `created_at`, а также `reason` при `MANUAL_REVIEW`.
+
+**Ошибки:**
+- `400` — отрицательная сумма кредита (`Amount must be greater than zero`)
+- `401` — нет или невалиден токен
+- `422` — невалидный срок кредита (`Term must be between 1 and 120 months`)
+- `503` — недоступность PostgreSQL / внутреннего сервиса
+```
 # Шаг 4. Данные, хранение и аналитика (ETL → БД → BI)
 
 ## 4.1. Проектирование базы данных
