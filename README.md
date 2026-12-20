@@ -231,32 +231,6 @@ Redis используется как быстрое хранилище подг
 | Деградация БКИ/ML | `200 OK` + `decision = MANUAL_REVIEW` + `reason` |
 | Деградация PostgreSQL | `503 Service Unavailable` |
 ```
-
----
-
-### Если нужен совсем короткий вариант (для README, если не хочешь раздувать)
-
-```markdown
-## Шаг 3. API-контракт
-
-Контракт внешнего API описан в [`openapi.yaml`](./openapi.yaml) (OpenAPI 3.0.3).
-
-**Эндпоинты:**
-- `POST /api/v1/scoring/evaluate` — отправка заявки на скоринг
-- `GET /api/v1/scoring/{application_id}` — чтение результата по ID заявки
-
-**Заголовки запроса:** `Authorization` (токен доступа, проверяется на Gateway), `X-Request-ID` (трассировка и идемпотентность), `Content-Type: application/json`.
-
-**Тело запроса (5 обязательных полей):** `client_id` (integer), `amount` (double, > 0), `term_months` (integer, 1–120), `income_declared` (double, ≥ 0), `loan_purpose` (enum).
-
-**Успешный ответ (200 OK):** `application_id`, `client_id`, `decision` (`APPROVED` / `REJECTED` / `MANUAL_REVIEW`), `pd` (0–1), `scoring_score` (0–1000), `model_version`, `created_at`, а также `reason` при `MANUAL_REVIEW`.
-
-**Ошибки:**
-- `400` — отрицательная сумма кредита (`Amount must be greater than zero`)
-- `401` — нет или невалиден токен
-- `422` — невалидный срок кредита (`Term must be between 1 and 120 months`)
-- `503` — недоступность PostgreSQL / внутреннего сервиса
-```
 # Шаг 4. Данные, хранение и аналитика (ETL → БД → BI)
 
 ## 4.1. Проектирование базы данных
