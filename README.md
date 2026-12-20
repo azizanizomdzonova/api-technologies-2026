@@ -144,3 +144,141 @@ High Risk Rate = (Количество заявок с PD выше устано�
 Например, заявку можно считать высокорисковой, если `PD` выше 0,5 (50%).
 
 **Назначение:** помогает риск-менеджеру оценивать уровень кредитного риска и отслеживать долю потенциально ненадёжных заёмщиков.
+
+# Шаг 5 Кэширование и Online Feature Store в Redis
+
+## Проблема
+
+в пик система не успевает в 2 секунды, потому что тяжелые запросы в DWH и запросы в БКИ занимают по 800–1200 мс. Еще клиент может несколько раз подряд нажать «Рассчитать» и каждый раз мы платим за БКИ
+
+решение:  тяжелое считаем заранее ночью и кладем в redis, а ответ БКИ держим в redis пару минут
+
+## Схема
+
+```mermaid
+flowchart TB
+    subgraph ONLINE["ОНЛАЙН-КОНТУР"]
+        C["1. Мобильное приложение"]
+        G["2. API Gateway"]
+        F["3. ETL / Feature Pipeline"]
+        R[("Redis — Online Feature Store")]
+        BKI["БКИ"]
+        ML["4. ML Scoring Service"]
+        DB[("5. PostgreSQL")]
+
+        C -->|"1. HTTPS / REST (JSON)"| G
+        G -->|"2. HTTPS / REST (JSON)"| F
+        F -->|"3. Redis GET: признаки и БКИ"| R
+        F -->|"4. Cache Miss: HTTPS / REST (JSON)"| BKI
+        F -->|"5. gRPC (Protobuf)"| ML
+        ML -->|"6. gRPC: PD"| F
+        F -->|"7. SQL INSERT"| DB
+        F -->|"8. HTTPS / REST (JSON)"| G
+        G -->|"9. HTTPS / REST (JSON)"| C
+    end
+
+    subgraph OFFLINE["ОФЛАЙН-КОНТУР"]
+        DWH[("DWH")]
+        ETL["Batch ETL Pipeline"]
+        DWH -->|"SQL: данные за 6 месяцев"| ETL
+        ETL -->|"Redis HSET: признаки клиентов"| R
+    end
+
+    subgraph ANALYTICS["АНАЛИТИКА"]
+        BI["6. BI-система"]
+        DB -->|"SQL"| BI
+    end
+```
+
+как работает:
+
+1) ночью batch ETL берет данные из DWH, считает признаки и кладет их в redis
+
+2) когда приходит заявка, feature pipeline читает готовые признаки из redis, это быстро
+
+3) в DWH во время заявки мы не ходим
+
+4) БКИ тоже сохраняем в redis но ненадолго
+## Cache-Aside
+
+это когда сам наш сервис (feature pipeline) работает с кэшем. Сначала смотрит в redis, а если там пусто, идет в источник и кладет результат в redis
+
+**Признаки из DWH**
+
+1) Cache Hit: ключ есть в redis, берем оттуда и идем дальше
+2) Cache Miss: ключа нет (например новый клиент), делаем один запрос в DWH, кладем в Redis. Если DWH не ответил вовремя, возвращаем `MANUAL_REVIEW`
+
+**Данные из БКИ**
+
+1) Cache Hit: клиент нажал «Рассчитать» еще раз за 5 минут, берем ответ из Redis, в БКИ не ходим и не платим
+2) Cache Miss: идем в БКИ, сохраняем ответ в Redis и используем его
+
+## Ключи и структура
+
+| Что хранится | Ключ | Тип | TTL |
+|---|---|---|---|
+| Признаки клиента | `scoring:features:client:{client_id}` | Hash | 24 часа |
+| Ответ БКИ | `scoring:bki:client:{client_id}` | String (JSON) | 5 минут |
+
+Пример признаков клиента (Hash):
+
+```
+HSET scoring:features:client:12345 avg_income_6m 78000 overdue_count_12m 0 active_loans_count 2 total_debt 340000
+EXPIRE scoring:features:client:12345 86400
+```
+
+Пример ответа БКИ (String):
+
+```
+SET scoring:bki:client:12345 '{"credit_score_bki": 710, "open_loans": 2}' EX 300
+```
+
+Hash для признаков потому что там много полей и их удобно читать по отдельности. Ответ БКИ читается целиком, поэтому хватает обычной строки с JSON
+
+## Код (Cache-Aside)
+
+```python
+import json
+import redis
+
+r = redis.Redis(host="redis", port=6379, decode_responses=True)
+
+
+def get_features(client_id):
+    key = f"scoring:features:client:{client_id}"
+
+    data = r.hgetall(key)
+    if data:                          # Cache Hit
+        return data
+
+    data = load_from_dwh(client_id)   # Cache Miss
+    r.hset(key, mapping=data)
+    r.expire(key, 86400)              # 24 часа
+    return data
+
+
+def get_bki(client_id):
+    key = f"scoring:bki:client:{client_id}"
+
+    data = r.get(key)
+    if data:                          # Cache Hit
+        return json.loads(data)
+
+    data = request_bki(client_id)     # Cache Miss
+    r.set(key, json.dumps(data), ex=300)  # 5 минут
+    return data
+```
+
+`load_from_dwh` и `request_bki` это просто функции, которые ходят во внешние системы (DWH и БКИ).
+
+## TTL
+
+DWH 24 часа, получается исторические данные за полгода за день почти не меняются, а ETL все равно обновляет их каждую ночь. TTL нужен на случай если ETL сломается, чтобы данные не жили вечно, а БКИ 5 минут и компромисс: чем больше TTL, тем быстрее ответ и меньше платных запросов в БКИ, но чем больше TTL, тем больше риск что данные устарели, например клиент только что взял кредит в другом банке, а мы этого не видим
+
+вывод : 5 минут хватает чтобы клиент мог несколько раз поменять сумму и срок, а риск что за это время всё сильно поменялось маленький
+
+## Почему кэшируем признаки, а не решение
+
+Решение зависит от суммы и срока кредита, а клиент их меняет. Если закэшировать решение, на новую сумму вернется старый ответ, а это неправильно, а признаки клиента (доход, просрочки, долги и тд) от суммы и срока не зависят, поэтому их можно использовать повторно. модель каждый раз заново считает PD + еще Batch ETL + Redis убирает тяжелые запросы к DWH из пути пользователя и получается, что тяжелое считается ночью, а днем остается быстрое чтение из Redis
+
+
