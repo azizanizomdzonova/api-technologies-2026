@@ -3,35 +3,51 @@ openapi: 3.0.3
 info:
   title: Credit Scoring API
   description: |
-    API системы кредитного скоринга.
+    Контракт внешнего API для оценки кредитной заявки.
 
-    Схема: Мобильное приложение → API Gateway → ETL / Feature Pipeline
-    (Redis, БКИ, ML Scoring Service) → PostgreSQL → ответ клиенту.
+    Как проходит запрос по нашей схеме:
+    мобильное приложение отправляет заявку в API Gateway,
+    Gateway передает её в ETL / Feature Pipeline,
+    который берёт признаки клиента из Redis,
+    при необходимости запрашивает БКИ,
+    отправляет вектор признаков в ML Scoring Service (gRPC),
+    сохраняет заявку, признаки и решение в PostgreSQL
+    и возвращает ответ обратно клиенту.
 
-    Идемпотентность: повторный запрос с тем же X-Request-ID возвращает
-    ранее созданный результат (тот же application_id).
+    Авторизация проверяется на API Gateway. В контракте указан
+    заголовок Authorization с токеном доступа.
 
-    Деградация: при недоступности БКИ или ML возвращается decision =
-    MANUAL_REVIEW; при недоступности PostgreSQL — HTTP 503.
-  version: 1.1.0
+    Повторный запрос с тем же X-Request-ID возвращает ранее
+    сохранённый результат (тот же application_id), новая заявка
+    не создаётся.
+
+    Если БКИ или ML-сервис не ответили вовремя, возвращается
+    200 OK с решением MANUAL_REVIEW и причиной в поле reason.
+    Если недоступна PostgreSQL — возвращается 503.
+  version: 1.0.0
 
 servers:
   - url: https://api.bank.example.ru
+    description: Production
 
 paths:
   /api/v1/scoring/evaluate:
     post:
       summary: Отправка заявки на кредитный скоринг
+      description: |
+        Принимает данные кредитной заявки и возвращает предварительное
+        решение. Если клиент повторно отправит запрос с тем же
+        X-Request-ID, вернётся ранее сохранённый результат.
       operationId: evaluateScoring
 
       security:
-        - BearerAuth: []
+        - ApiKeyAuth: []
 
       parameters:
         - name: X-Request-ID
           in: header
           required: true
-          description: Уникальный идентификатор запроса (также ключ идемпотентности)
+          description: Уникальный ID запроса для трассировки и защиты от дублей
           schema:
             type: string
           example: req-123456
@@ -42,38 +58,189 @@ paths:
           application/json:
             schema:
               type: object
-              required: [client_id, amount, term_months, income_declared, loan_purpose]
+              required:
+                - client_id
+                - amount
+                - term_months
+                - income_declared
+                - loan_purpose
               properties:
                 client_id:
                   type: integer
+                  description: ID клиента в системе банка
                   example: 12345
                 amount:
                   type: number
                   format: double
                   exclusiveMinimum: 0
+                  description: Запрашиваемая сумма кредита (должна быть больше 0)
                   example: 500000
                 term_months:
                   type: integer
                   minimum: 1
                   maximum: 120
+                  description: Срок кредита в месяцах (от 1 до 120)
                   example: 24
                 income_declared:
                   type: number
                   format: double
                   minimum: 0
+                  description: Заявленный доход клиента
                   example: 75000
                 loan_purpose:
                   type: string
                   enum: [consumer, mortgage, car, business, refinance, other]
+                  description: Цель кредита
                   example: consumer
 
       responses:
         "200":
-          description: Результат кредитного скоринга
+          description: Результат скоринга (в том числе случай MANUAL_REVIEW)
           headers:
             X-Request-ID:
+              description: ID запроса, продублированный в ответе для логов
               schema:
                 type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - application_id
+                  - decision
+                  - created_at
+                properties:
+                  application_id:
+                    type: string
+                    example: app-98765
+                  client_id:
+                    type: integer
+                    example: 12345
+                  decision:
+                    type: string
+                    enum: [APPROVED, REJECTED, MANUAL_REVIEW]
+                    example: APPROVED
+                  pd:
+                    type: number
+                    format: float
+                    minimum: 0
+                    maximum: 1
+                    description: Вероятность дефолта (PD) от 0 до 1
+                    example: 0.08
+                  scoring_score:
+                    type: integer
+                    description: Скоринговый балл от 0 до 1000
+                    example: 920
+                  model_version:
+                    type: string
+                    example: credit-model-v1.0
+                  reason:
+                    type: string
+                    description: Причина ручного разбора, если decision = MANUAL_REVIEW
+                    example: BKI_UNAVAILABLE
+                  created_at:
+                    type: string
+                    format: date-time
+                    example: "2026-12-18T10:30:00Z"
+              example:
+                application_id: app-98765
+                client_id: 12345
+                decision: APPROVED
+                pd: 0.08
+                scoring_score: 920
+                model_version: credit-model-v1.0
+                created_at: "2026-12-18T10:30:00Z"
+
+        "400":
+          description: Некорректный запрос (например, отрицательная сумма кредита)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+              example:
+                error: Bad Request
+                message: Amount must be greater than zero
+
+        "401":
+          description: Нет токена или токен невалиден
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+              example:
+                error: Unauthorized
+                message: Invalid or missing access token
+
+        "422":
+          description: Ошибка валидации параметров (например, невалидный срок кредита)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+              example:
+                error: Unprocessable Entity
+                message: Term must be between 1 and 120 months
+
+        "503":
+          description: База данных или внутренний сервис временно недоступны
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+              example:
+                error: Service Unavailable
+                message: Scoring backend temporarily unavailable
+
+  /api/v1/scoring/{application_id}:
+    get:
+      summary: Получение решения по ID заявки
+      description: |
+        Используется, если клиент потерял соединение или заявка ушла
+        на ручной разбор (MANUAL_REVIEW), чтобы перечитать результат
+        из PostgreSQL.
+      operationId: getScoringResult
+
+      security:
+        - ApiKeyAuth: []
+
+      parameters:
+        - name: application_id
+          in: path
+          required: true
+          schema:
+            type: string
+          example: app-98765
+
+        - name: X-Request-ID
+          in: header
+          required: true
+          schema:
+            type: string
+          example: req-123457
+
+      responses:
+        "200":
+          description: Сохранённый результат скоринга
           content:
             application/json:
               schema:
@@ -92,126 +259,39 @@ paths:
                   pd:
                     type: number
                     format: float
-                    minimum: 0
-                    maximum: 1
-                    description: Probability of Default (0–1)
                     example: 0.08
                   scoring_score:
                     type: integer
-                    description: Скоринговый балл (0–1000)
                     example: 920
                   model_version:
                     type: string
                     example: credit-model-v1.0
                   reason:
                     type: string
-                    description: Причина MANUAL_REVIEW (если применимо)
                     example: BKI_UNAVAILABLE
                   created_at:
                     type: string
                     format: date-time
                     example: "2026-12-18T10:30:00Z"
-
-        "400":
-          description: Некорректный запрос
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-
-        "401":
-          description: Ошибка авторизации
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-
-        "422":
-          description: Ошибка валидации данных
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-
-        "503":
-          description: Сервис временно недоступен (например, PostgreSQL)
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-
-  /api/v1/scoring/{application_id}:
-    get:
-      summary: Получение результата по application_id
-      operationId: getScoringResult
-      security:
-        - BearerAuth: []
-      parameters:
-        - name: application_id
-          in: path
-          required: true
-          schema:
-            type: string
-          example: app-98765
-        - name: X-Request-ID
-          in: header
-          required: true
-          schema:
-            type: string
-      responses:
-        "200":
-          description: Результат скоринга
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ScoringResult'
         "404":
-          description: Заявка не найдена
+          description: Заявка с таким ID не найдена
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                type: object
+                properties:
+                  error:
+                    type: string
+                  message:
+                    type: string
+              example:
+                error: Not Found
+                message: Application not found
 
 components:
   securitySchemes:
-    BearerAuth:
-      type: http
-      scheme: bearer
-      bearerFormat: JWT
-
-  schemas:
-    ScoringResult:
-      type: object
-      properties:
-        application_id:
-          type: string
-          example: app-98765
-        client_id:
-          type: integer
-          example: 12345
-        decision:
-          type: string
-          enum: [APPROVED, REJECTED, MANUAL_REVIEW]
-        pd:
-          type: number
-          format: float
-        scoring_score:
-          type: integer
-        model_version:
-          type: string
-        reason:
-          type: string
-        created_at:
-          type: string
-          format: date-time
-
-    Error:
-      type: object
-      required: [error, message]
-      properties:
-        error:
-          type: string
-          example: Bad Request
-        message:
-          type: string
-          example: Amount must be greater than zero
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: Токен доступа, передаваемый в заголовке Authorization
